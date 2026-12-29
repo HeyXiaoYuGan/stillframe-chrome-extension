@@ -1,5 +1,31 @@
 # StillFrame 版本说明 / Release Notes
 
+## v1.0.6
+
+- 汇总自 v1.0.5 以来的下载和打包修复。B站支持单视频 ZIP、附件可用性检测和包内获取报告。
+- 后台使用 Mediabunny 1.66.8 处理 HLS 独立音轨，补充分片异常恢复和合并后校验。相对 v1.0.5.4，功能和权限保持不变。
+- This release includes single-video ZIP downloads and attachment checks for Bilibili, plus HLS audio remuxing and segment recovery. No new permissions.
+
+## v1.0.5.4
+
+- 修复 HLS 视频和音频使用独立清单时，直接下载和 ZIP 只有画面的问题。后台统一使用 Mediabunny 1.66.8 合并并校验输出音视频轨，保留音频早于首帧的时间差。
+- 保留分片读取校验、临时故障重试和备用清单选择。缺少声明的音轨时停止保存该项，其他可用项仍可继续。清单加密时拒绝处理。
+- Direct and ZIP downloads now remux HLS with the matching audio rendition into MP4 and verify the output tracks. An unavailable required track fails the item.
+
+## v1.0.5.3
+
+- 内置 Mediabunny 从 1.51.0 升级到 1.66.8，用于 DASH 音视频合并及网页 HLS 转 MP4。新版改进了对开头不完整的 MPEG-TS 数据包和部分带填充块的 MP4 文件的识别。
+- 修复网页 HLS 合并只识别播放清单、无法读取实际分片的问题，继续拒绝受保护的播放列表。
+- 沿用原扩展 ID、权限与设置。更新后重新加载扩展，刷新已打开的视频页面。
+- Updated the bundled Mediabunny remuxer from 1.51.0 to 1.66.8. The extension ID, permissions and settings are unchanged.
+
+## v1.0.5.2
+
+- 允许单个主视频打包，修复固定窗口识别来源标签页错误。选择字幕、封面或弹幕后，下载当前视频也会打包。
+- 下载前检测独立音轨、字幕内容、封面与弹幕，不可用项置灰。下载时复核并记录每项结果，保留可用语言与视频。
+- 修正部分 HLS 清单与 DASH 流混淆、错误响应被当成分片、分片范围不完整及备用清单未尝试的问题。保持对受保护内容的限制。
+- Single-video ZIP support, per-item availability checks, attachment reporting and HLS segment validation.
+
 ## v1.0.5
 
 ### 中文公告

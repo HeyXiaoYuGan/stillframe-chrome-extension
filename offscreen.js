@@ -1,7 +1,11 @@
 import {
   ALL_FORMATS,
   BlobSource,
+  BufferSource,
+  CustomPathedSource,
+  HLS_FORMATS,
   Conversion,
+  EncodedPacketSink,
   Input,
   LogLevel,
   Logging,
@@ -370,7 +374,8 @@ function parseHlsAttributes(line) {
 function inspectHlsProtection(lines = []) {
   const protectedKeys = lines
     .filter(
-      (line) => line.startsWith("#EXT-X-KEY:") && !/METHOD=NONE(?:,|$)/i.test(line),
+      (line) => /^#EXT-X-(?:SESSION-)?KEY:/i.test(line) &&
+        !/(?:^|[:,])\s*METHOD=NONE\s*(?:,|$)/i.test(line),
     )
     .map(parseHlsAttributes);
   if (!protectedKeys.length) return { encrypted: false, methods: [], systems: [] };
@@ -416,45 +421,97 @@ async function fetchHlsText(url, signal) {
   }, 30000, signal);
   if (!response.ok) throw new Error(`HLS 播放列表读取失败（${response.status}）`);
   const text = await response.text();
-  if (!text.trimStart().startsWith("#EXTM3U")) {
+  if (text.length > 2_000_000 || !text.trimStart().startsWith("#EXTM3U")) {
     throw new Error("资源不是有效的 m3u8 播放列表。");
   }
   return { text, url: response.url || url };
 }
 
-async function resolveHlsMediaPlaylist(url, depth = 0, signal) {
+function assertClearHls(lines) {
+  const protection = inspectHlsProtection(lines);
+  if (!protection.encrypted) return;
+  const details = [...protection.methods, ...protection.systems].join(" / ");
+  throw new Error("检测到 HLS 加密（" + (details || "EXT-X-KEY") + "），已停止处理。");
+}
+
+function selectHlsAudio(lines, groupId) {
+  if (!groupId) return null;
+  const matches = lines.filter(line => line.startsWith("#EXT-X-MEDIA:"))
+    .map(parseHlsAttributes)
+    .filter(track => track.TYPE === "AUDIO" && track["GROUP-ID"] === groupId);
+  if (!matches.length) throw new Error("HLS 清单缺少视频指定的音频组。");
+  // A rendition without URI is carried by the video segments themselves.
+  return matches.find(track => track.DEFAULT === "YES") ||
+    matches.find(track => track.AUTOSELECT === "YES") || matches[0];
+}
+
+async function resolveHlsMediaPlaylist(url, depth, signal, tabId, prefetchedPlaylist) {
   if (depth > 4) throw new Error("HLS 主播放列表嵌套过深。");
-  const candidates = Array.isArray(url) ? url : [url];
-  let fetched;
+  let fetched = prefetchedPlaylist?.text?.trimStart().startsWith("#EXTM3U")
+    ? prefetchedPlaylist : null;
   let lastError;
-  for (const candidate of candidates) {
-    try {
-      fetched = await fetchHlsText(candidate, signal);
-      break;
-    } catch (error) {
-      lastError = error;
-      if (signal?.aborted) throw error;
+  if (!fetched) {
+    const candidates = Array.isArray(url) ? url : [url];
+    for (const candidate of candidates) {
+      try {
+        fetched = await fetchHlsText(candidate, signal);
+        break;
+      } catch (error) {
+        lastError = error;
+        if (signal?.aborted) throw error;
+      }
+    }
+    if (!fetched && tabId) {
+      for (const candidate of candidates) {
+        fetched = await fetchHlsPlaylistViaTab(tabId, candidate, signal);
+        if (fetched) break;
+      }
     }
   }
   if (!fetched) throw lastError || new Error("HLS 播放列表读取失败。");
   const { text } = fetched;
-  const playlistUrl = fetched.url;
-  const lines = text.split(/\r?\n/).map((line) => line.trim());
+  const playlistUrl = fetched.url || (Array.isArray(url) ? url[0] : url);
+  const lines = text.split(/\r?\n/).map(line => line.trim());
+  assertClearHls(lines);
   const variants = [];
   for (let index = 0; index < lines.length; index += 1) {
     if (!lines[index].startsWith("#EXT-X-STREAM-INF:")) continue;
     const attributes = parseHlsAttributes(lines[index]);
-    const nextLine = lines.slice(index + 1).find((line) => line && !line.startsWith("#"));
+    const nextLine = lines.slice(index + 1).find(line => line && !line.startsWith("#"));
     if (!nextLine) continue;
     variants.push({
       urls: hlsResourceUrlCandidates(nextLine, playlistUrl),
       bandwidth: Number(attributes.BANDWIDTH) || 0,
-      resolution: attributes.RESOLUTION || "",
+      audioGroup: attributes.AUDIO,
+      declaresAudio: /(?:^|,)\s*(?:mp4a|aac|opus|ac-3|ec-3|flac|alac|mp3)\b/i.test(attributes.CODECS || ""),
     });
   }
-  if (!variants.length) return { url: playlistUrl, text, lines };
+  if (!variants.length) return { url: playlistUrl, lines };
   variants.sort((a, b) => b.bandwidth - a.bandwidth);
-  return resolveHlsMediaPlaylist(variants[0].urls, depth + 1, signal);
+  for (const variant of variants) {
+    let video;
+    try {
+      video = await resolveHlsMediaPlaylist(variant.urls, depth + 1, signal, tabId);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      lastError = error;
+      continue;
+    }
+    const audio = selectHlsAudio(lines, variant.audioGroup);
+    video.bandwidth = variant.bandwidth;
+    video.requiresAudio ||= Boolean(audio || variant.declaresAudio);
+    if (audio?.URI) {
+      const urls = hlsResourceUrlCandidates(audio.URI, playlistUrl);
+      try {
+        video.audio = await resolveHlsMediaPlaylist(urls, depth + 1, signal, tabId);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        throw new Error("无法读取 HLS 独立音轨：" + error.message);
+      }
+    }
+    return video;
+  }
+  throw lastError;
 }
 
 async function fetchHlsResourceViaTab(tabId, urls, range, signal) {
@@ -506,47 +563,30 @@ function concatenateBytes(chunks, totalLength) {
   return merged;
 }
 
-async function fetchHlsVideo(
-  url,
-  onProgress = () => {},
-  signal,
-  prefetchedPlaylist = null,
-  sourceTabId = 0,
-  jobId = "",
-) {
-  const playlist =
-    prefetchedPlaylist?.text?.trimStart().startsWith("#EXTM3U")
-      ? {
-          url: prefetchedPlaylist.url || url,
-          text: prefetchedPlaylist.text,
-          lines: prefetchedPlaylist.text.split(/\r?\n/).map((line) => line.trim()),
-        }
-      : await resolveHlsMediaPlaylist(url, 0, signal);
-  const protection = inspectHlsProtection(playlist.lines);
-  if (protection.encrypted) {
-    const details = [...protection.methods, ...protection.systems].join(" / ");
-    throw new Error(
-      `检测到 HLS 加密（${details || "EXT-X-KEY"}）；当前版本仅识别保护方式，不提取密钥或解密分片。`,
-    );
-  }
-
+async function stageHlsTrack(playlist, onProgress, signal, sourceTabId, jobId, byteLimit = Infinity) {
   const resources = [];
   let hasInitSegment = false;
+  const hasFullSegments = playlist.lines.some(line => line && !line.startsWith("#"));
+  let mediaCount = 0;
   let pendingByteRange = null;
   let previousRangeEnd = 0;
   for (let index = 0; index < playlist.lines.length; index += 1) {
     const line = playlist.lines[index];
-    if (line.startsWith("#EXT-X-MAP:")) {
+    const partial = !hasFullSegments && line.startsWith("#EXT-X-PART:");
+    if (line.startsWith("#EXT-X-MAP:") || partial) {
       const attributes = parseHlsAttributes(line);
       if (attributes.URI) {
         const [lengthText, offsetText] = String(attributes.BYTERANGE || "").split("@");
         const length = Number(lengthText) || 0;
-        const start = Number(offsetText) || 0;
+        const start = partial && offsetText === undefined ? previousRangeEnd : Number(offsetText) || 0;
         resources.push({
+          line: index, init: !partial,
           urls: hlsResourceUrlCandidates(attributes.URI, playlist.url),
           range: length ? { start, length } : null,
         });
-        hasInitSegment = true;
+        previousRangeEnd = start + length;
+        if (partial) mediaCount += 1;
+        else hasInitSegment = true;
       }
       continue;
     }
@@ -562,7 +602,9 @@ async function fetchHlsVideo(
       continue;
     }
     if (!line || line.startsWith("#")) continue;
+    mediaCount += 1;
     resources.push({
+      line: index,
       urls: hlsResourceUrlCandidates(line, playlist.url),
       range: pendingByteRange,
     });
@@ -572,7 +614,7 @@ async function fetchHlsVideo(
     }
   }
 
-  if (!resources.length) throw new Error("m3u8 播放列表中没有可下载的分片。");
+  if (!mediaCount) throw new Error("m3u8 播放列表中没有可下载的分片。");
   if (resources.length > 3000) throw new Error("HLS 分片超过 3000 个，已停止处理。");
 
   const firstMediaPath = new URL(
@@ -587,44 +629,48 @@ async function fetchHlsVideo(
   let totalLength = 0;
   let diskClosed = false;
   const fetchResource = async (resource, index) => {
-    let response;
     let lastStatus = 0;
-    for (const resourceUrl of resource.urls) {
-      try {
-        response = await fetchWithTimeout(resourceUrl, {
-          credentials: "include",
-          cache: "no-store",
-          headers: resource.range
-            ? {
-                Range: `bytes=${resource.range.start}-${resource.range.start + resource.range.length - 1}`,
-              }
-            : undefined,
-        }, 30000, signal);
-        lastStatus = response.status;
-        if (response.ok) break;
-      } catch (error) {
-        response = null;
-        if (signal?.aborted) throw error;
+    const range = resource.range;
+    const looksLikeError = bytes => /^(?:<!doctype|<html|<\?xml|#EXTM3U|\{\s*"|\[\s*\{)/i.test(
+      String.fromCharCode(...bytes.subarray(0, 40)).trimStart());
+    const valid = bytes => bytes?.length && (!range || bytes.length === range.length) && !looksLikeError(bytes);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      for (const resourceUrl of resource.urls) {
+        if (signal?.aborted) throw new Error("后台任务已取消。");
+        try {
+          const response = await fetchWithTimeout(resourceUrl, {
+            credentials: "include",
+            cache: "no-store",
+            headers: range ? { Range: "bytes=" + range.start + "-" + (range.start + range.length - 1) } : undefined,
+          }, 30000, signal);
+          lastStatus = response.status;
+          if (!response.ok || /html|json|xml|mpegurl/i.test(response.headers.get("content-type") || "")) {
+            await response.body?.cancel().catch(() => {});
+            continue;
+          }
+          let bytes = new Uint8Array(await response.arrayBuffer());
+          if (looksLikeError(bytes)) continue;
+          if (range && response.status === 200 && bytes.length > range.length) {
+            bytes = bytes.slice(range.start, range.start + range.length);
+          }
+          const returnedRange = response.headers.get("content-range")?.match(/^bytes (\d+)-(\d+)\/(\d+)/i);
+          if (returnedRange && (Number(returnedRange[1]) !== (range?.start || 0) ||
+              bytes.length !== (range?.length || Number(returnedRange[3])))) continue;
+          if (valid(bytes)) return bytes;
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          lastStatus = 0;
+        }
+      }
+      if (attempt === 0) {
+        const pageBytes = await fetchHlsResourceViaTab(sourceTabId, resource.urls, range, signal);
+        if (valid(pageBytes)) return pageBytes;
+        if ([401, 403, 404, 412].includes(lastStatus)) break;
+        await new Promise(resolve => setTimeout(resolve, 300));
       }
     }
-    if (!response?.ok) {
-      const pageBytes = await fetchHlsResourceViaTab(
-        sourceTabId,
-        resource.urls,
-        resource.range,
-        signal,
-      );
-      if (pageBytes?.length) return pageBytes;
-      throw new Error(`HLS 分片 ${index + 1} 读取失败（${lastStatus}）`);
-    }
-    let bytes = new Uint8Array(await response.arrayBuffer());
-    if (resource.range && response.status === 200 && bytes.length > resource.range.length) {
-      bytes = bytes.slice(
-        resource.range.start,
-        resource.range.start + resource.range.length,
-      );
-    }
-    return bytes;
+    throw new Error("HLS 分片 " + (index + 1) + " 读取失败（" +
+      (lastStatus === 200 || lastStatus === 206 ? "响应无效或不完整" : lastStatus || "网络异常") + "）");
   };
   try {
     const parallelism = 4;
@@ -636,10 +682,14 @@ async function fetchHlsVideo(
       );
       for (let offset = 0; offset < batch.length; offset += 1) {
         const bytes = batch[offset];
+        const resource = resources[start + offset];
+        resource.offset = totalLength;
+        resource.size = bytes.length;
         totalLength += bytes.length;
         if (diskTarget) await diskTarget.writable.write(bytes);
         else chunks[start + offset] = bytes;
       }
+      if (totalLength > byteLimit) throw new Error("所选媒体总大小超过 500 MB，请减少选择后重试。");
       const sizeLimit = diskTarget ? 4 * 1024 * 1024 * 1024 : 500 * 1024 * 1024;
       if (totalLength > sizeLimit) {
         throw new Error(
@@ -663,13 +713,13 @@ async function fetchHlsVideo(
           storedFile.size,
           extension === "mp4" ? "video/mp4" : "video/mp2t",
         ),
-        extension,
+        extension, resources, lines: playlist.lines, bandwidth: playlist.bandwidth,
         removeTempFile: diskTarget.removeTempFile,
       };
     }
     return {
       bytes: concatenateBytes(chunks, totalLength),
-      extension,
+      extension, resources, lines: playlist.lines,
     };
   } catch (error) {
     if (diskTarget && !diskClosed) {
@@ -677,6 +727,143 @@ async function fetchHlsVideo(
     }
     await diskTarget?.removeTempFile();
     throw error;
+  }
+}
+
+// Each validated byte range is now a standalone slice. Give Mediabunny only
+// these slices and local playlists, never the original network URLs or keys.
+function stagedHlsInput(video, audio) {
+  const sources = new Map();
+  const addText = (name, text) => {
+    const bytes = new TextEncoder().encode(text);
+    sources.set(name, () => new BufferSource(bytes));
+  };
+  const addTrack = (name, track) => {
+    const blob = track.file || new Blob([track.bytes]);
+    const lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-PLAYLIST-TYPE:VOD"];
+    let index = 0;
+    for (const [lineNumber, line] of track.lines.entries()) {
+      const part = track.resources[index];
+      if (part?.line === lineNumber) {
+        const path = name + "-" + index;
+        const slice = blob.slice(part.offset, part.offset + part.size);
+        sources.set(path, () => new BlobSource(slice));
+        if (part.init) {
+          lines.push('#EXT-X-MAP:URI="' + path + '"');
+        } else {
+          if (line.startsWith("#EXT-X-PART:")) {
+            lines.push("#EXTINF:" + parseHlsAttributes(line).DURATION + ",");
+          }
+          lines.push(path);
+        }
+        index++;
+      } else if (/^#(?:EXTINF:|EXT-X-(?:TARGETDURATION:|MEDIA-SEQUENCE:|PROGRAM-DATE-TIME:|DISCONTINUITY(?:-SEQUENCE:|$)))/.test(line)) {
+        lines.push(line);
+      }
+    }
+    lines.push("#EXT-X-ENDLIST");
+    addText(name + ".m3u8", lines.join("\n"));
+  };
+
+  // Some lists split a single ordinary MP4 into byte chunks with no init segment.
+  if (!audio && video.extension === "mp4" && !video.resources.some(part => part.init)) {
+    return new Input({ source: new BlobSource(video.file || new Blob([video.bytes])), formats: ALL_FORMATS });
+  }
+  addTrack("video", video);
+  if (audio) {
+    addTrack("audio", audio);
+    addText("master.m3u8", [
+      "#EXTM3U",
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",NAME="Default",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"',
+      `#EXT-X-STREAM-INF:BANDWIDTH=${video.bandwidth || 1},AUDIO="main"`,
+      "video.m3u8",
+    ].join("\n"));
+  }
+  const source = new CustomPathedSource(audio ? "master.m3u8" : "video.m3u8", ({ path }) => {
+    const open = sources.get(path);
+    if (!open) throw new Error("HLS 分片索引无效。");
+    return open();
+  });
+  return new Input({ source, formats: HLS_FORMATS });
+}
+
+async function muxStagedHls(video, audio, requiresAudio, jobId, signal, progress) {
+  const input = stagedHlsInput(video, audio);
+  let temp;
+  let output;
+  let conversion;
+  const cancel = () => {
+    conversion?.cancel().catch(() => {});
+    input.dispose();
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    signal.throwIfAborted();
+    const videoTrack = await input.getPrimaryVideoTrack();
+    const audioTrack = await input.getPrimaryAudioTrack();
+    if (!videoTrack) throw new Error("未识别到 HLS 视频轨。");
+    if (requiresAudio && !audioTrack) throw new Error("HLS 声明了音轨，但未读取到音频。");
+    // Some audio starts just before the first video frame. Keep the common
+    // timeline, including negative timestamps, instead of trimming to zero.
+    const start = await input.getFirstTimestamp([videoTrack, audioTrack].filter(Boolean));
+    temp = await createTemporaryMediaTarget(jobId + "-mux");
+    output = new Output({
+      format: new Mp4OutputFormat(),
+      target: new StreamTarget(temp.writable, { chunked: true, chunkSize: MEDIA_IO_CHUNK_SIZE }),
+    });
+    conversion = await Conversion.init({
+      input, output, tracks: "primary", copy: { mode: "forced" }, trim: { start }, showWarnings: false,
+    });
+    if (!conversion.isValid || !conversion.utilizedTracks.some(track => track.type === "video")) {
+      throw new Error("HLS 视频无法无损封装为 MP4。");
+    }
+    if (audioTrack && !conversion.utilizedTracks.some(track => track.type === "audio")) {
+      throw new Error("HLS 音轨无法无损封装，已停止保存。");
+    }
+    conversion.onProgress = progress;
+    signal.throwIfAborted();
+    await conversion.execute();
+    signal.throwIfAborted();
+    const stored = await temp.handle.getFile();
+    const file = stored.slice(0, stored.size, "video/mp4");
+    const hasAudio = await checkPackagedTracks(file, Boolean(audioTrack));
+    if (audioTrack && !hasAudio) throw new Error("合并后的 MP4 缺少有效音频，已停止保存。");
+    signal.throwIfAborted();
+    return { file, extension: "mp4", removeTempFile: temp.removeTempFile };
+  } catch (error) {
+    if (output && output.state !== "finalized") await output.cancel().catch(() => {});
+    await temp?.writable.abort().catch(() => {});
+    await temp?.removeTempFile();
+    if (signal.aborted) throw new Error("后台任务已取消。");
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    input.dispose();
+  }
+}
+
+async function fetchHlsVideo(url, progress, signal, prefetchedPlaylist, tabId, jobId, byteLimit = Infinity) {
+  const playlist = await resolveHlsMediaPlaylist(url, 0, signal, tabId, prefetchedPlaylist);
+  const videoShare = playlist.audio ? 60 : 80;
+  const report = (start, weight) => (index, total) =>
+    progress(start + Math.round(weight * (index + 1) / total));
+  const video = await stageHlsTrack(playlist, report(0, videoShare), signal, tabId, jobId, byteLimit);
+  let audio;
+  try {
+    if (playlist.audio) {
+      try {
+        audio = await stageHlsTrack(playlist.audio, report(videoShare, 80 - videoShare),
+          signal, tabId, jobId + "-audio", byteLimit - sourceByteLength(video.file || video.bytes));
+      } catch (error) {
+        throw new Error("HLS 独立音轨读取失败：" + error.message);
+      }
+    }
+    signal.throwIfAborted();
+    return await muxStagedHls(video, audio, playlist.requiresAudio, jobId, signal,
+      value => progress(80 + Math.round(20 * value)));
+  } finally {
+    await audio?.removeTempFile?.();
+    await video.removeTempFile?.();
   }
 }
 
@@ -732,6 +919,7 @@ async function runZipJob(message) {
   activeAbortController = new AbortController();
   const files = [];
   let totalBytes = 0;
+  let lastHlsError;
 
   try {
     for (let position = 0; position < message.images.length; position += 1) {
@@ -752,15 +940,26 @@ async function runZipJob(message) {
               isHlsUrl(candidate) ||
               (image.streamType === "hls" && candidate === image.url)
             ) {
-              const hls = await fetchHlsVideo(candidate, (segment, total) => {
-                sendProgress(
+              const hls = await readHlsCandidates(
+                {
+                  url: candidate, tabId: image.tabId || message.tabId,
+                  byteLimit: 500 * 1024 * 1024 - totalBytes,
+                }, message.jobId, activeAbortController.signal,
+                percent => sendProgress(
                   message.jobId,
-                  Math.round(((position + segment / total) / message.images.length) * 78),
-                  `正在合并第 ${position + 1} 个视频的 HLS 分片 ${segment + 1}/${total}…`,
-                );
-              }, activeAbortController.signal);
-              bytes = hls.bytes;
-              extension = hls.extension;
+                  Math.round(((position + percent / 100) / message.images.length) * 78),
+                  `正在合并第 ${position + 1} 个 HLS 视频… ${percent}%`,
+                ),
+              );
+              try {
+                if (totalBytes + hls.file.size > 500 * 1024 * 1024) {
+                  throw new Error("所选媒体总大小超过 500 MB，请减少选择后重试。");
+                }
+                bytes = new Uint8Array(await hls.file.arrayBuffer());
+                extension = hls.extension;
+              } finally {
+                await hls.removeTempFile();
+              }
               break;
             }
             const response = await fetchWithTimeout(candidate, {
@@ -781,7 +980,11 @@ async function runZipJob(message) {
               /^data:image\/webp/i.test(candidate) ||
               /\.webp(?:$|[?#@])/i.test(candidate);
             break;
-          } catch {
+          } catch (error) {
+            if (isHlsUrl(candidate) || image.streamType === "hls") {
+              lastHlsError = error;
+              throw error;
+            }
             // Try the next available image size.
           }
         }
@@ -809,6 +1012,7 @@ async function runZipJob(message) {
     }
 
     if (!files.length) {
+      if (lastHlsError) throw lastHlsError;
       throw new Error("媒体受到原网站保护，暂时无法打包。可尝试使用“逐项下载”。");
     }
 
@@ -825,6 +1029,7 @@ async function runZipJob(message) {
       archiveName: message.archiveName,
       successCount: files.length,
       failedCount: message.images.length - files.length,
+      failureSummary: lastHlsError?.message,
     });
   } finally {
     busy = false;
@@ -1199,6 +1404,57 @@ async function runDashMuxJob(message) {
   }
 }
 
+async function checkPackagedTracks(source, checkAudio) {
+  const blob = source instanceof Blob ? source : new Blob([source]);
+  const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+  try {
+    const hasData = async track => track && (await new EncodedPacketSink(track).getFirstPacket())?.data?.length > 0;
+    if (!await hasData(await input.getPrimaryVideoTrack())) {
+      throw new Error("未读取到有效视频帧");
+    }
+    if (checkAudio) {
+      try {
+        return Boolean(await hasData(await input.getPrimaryAudioTrack()));
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  } finally {
+    input.dispose();
+  }
+}
+
+async function readBilibiliAttachment(attachment, signal) {
+  if (attachment.error) throw new Error(attachment.error);
+  if (attachment.text?.trim() && attachment.count > 0) {
+    return { name: attachment.name, source: new TextEncoder().encode(attachment.text),
+      detail: attachment.count + " 条台词" };
+  }
+  const url = String(attachment.url || "").replace(/^\/\//, "https://");
+  if (!/^https?:\/\//i.test(url)) throw new Error("无可用地址");
+  const response = await fetchWithTimeout(url, { credentials: "include", cache: "no-store" }, 30000, signal);
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  const blob = await response.blob();
+  if (!blob.size || blob.size > BILIBILI_SINGLE_PART_LIMIT) throw new Error("附件为空或超出大小限制");
+  if (attachment.label === "封面") {
+    const image = await createImageBitmap(blob).catch(() => null);
+    if (!image) throw new Error("无法解码封面图片");
+    const detail = image.width + "×" + image.height;
+    image.close();
+    const bytes = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+    const ext = bytes[0] === 0x89 ? "png" : bytes[0] === 0x47 ? "gif" :
+      bytes[0] === 0x52 ? "webp" : bytes[0] === 0xff ? "jpg" : "avif";
+    return { name: replaceExtension(attachment.name, ext), source: blob, detail };
+  }
+  const xml = new DOMParser().parseFromString(await blob.text(), "application/xml");
+  const count = [...xml.querySelectorAll("i > d[p]")].filter(node => node.textContent.trim()).length;
+  if (xml.documentElement.localName !== "i" || xml.querySelector("parsererror") || !count) {
+    throw new Error("未返回有效 XML 弹幕");
+  }
+  return { name: attachment.name, source: blob, detail: count + " 条弹幕" };
+}
+
 async function runBilibiliPartsZipJob(message) {
   if (busy) throw new Error("已有一个后台媒体任务正在运行，请等待它完成。");
   busy = true;
@@ -1212,6 +1468,9 @@ async function runBilibiliPartsZipJob(message) {
     : [];
   const items = (Array.isArray(message.items) ? message.items : []).slice(0, 50);
   const selectedCount = Math.max(items.length, Number(message.selectedCount) || 0);
+  const report = [];
+  const missing = [];
+  const pendingAttachments = [];
 
   const archiveFilename = (index, isOnlyArchive = false) => {
     const original = String(message.archiveName || "STILLFRAME-001.zip");
@@ -1246,6 +1505,8 @@ async function runBilibiliPartsZipJob(message) {
         successCount,
         failedCount: selectedCount - successCount,
         failureSummary: failures.slice(0, 3).join("；"),
+        missingCount: missing.length,
+        missingLabels: [...new Set(missing)].join("、"),
       });
       if (!response?.downloaded) {
         throw new Error(response?.error || `Chrome 无法创建第 ${archiveCount} 个分P ZIP 下载。`);
@@ -1284,21 +1545,32 @@ async function runBilibiliPartsZipJob(message) {
         })
         .catch(() => {});
       let temporaryMedia = null;
+      let writing = false;
       try {
         let source;
+        let videoBlob;
         if (item.videoUrls?.length) {
-          const videoBlob = await fetchFirstMediaBlob(
+          videoBlob = await fetchFirstMediaBlob(
             item.videoUrls,
             `分P ${index + 1} 视频流`,
             activeAbortController.signal,
-          );
+          ).catch(error => {
+            if (!item.hlsUrls?.length || activeAbortController.signal.aborted) throw error;
+            return null;
+          });
+        }
+        if (videoBlob) {
           if (item.needsMux) {
             const audioBlob = item.audioUrls?.length
               ? await fetchFirstMediaBlob(
                   item.audioUrls,
                   `分P ${index + 1} 音频流`,
                   activeAbortController.signal,
-                )
+                ).catch(error => {
+                  if (activeAbortController.signal.aborted) throw error;
+                  // Keep the video and report the missing track after inspecting the final MP4.
+                  return null;
+                })
               : null;
             temporaryMedia = await muxDashMedia(
               videoBlob,
@@ -1324,29 +1596,24 @@ async function runBilibiliPartsZipJob(message) {
             source = videoBlob;
           }
         } else if (item.hlsUrls?.length) {
-          let lastError;
-          for (const hlsUrl of item.hlsUrls) {
-            try {
-              source = (
-                await fetchHlsVideo(
-                  hlsUrl,
-                  () => {},
-                  activeAbortController.signal,
-                )
-              ).bytes;
-              break;
-            } catch (error) {
-              lastError = error;
-            }
-          }
-          if (!source) throw lastError || new Error("没有可用的 HLS 视频流。");
+          temporaryMedia = await readHlsCandidates(
+            { ...item, urls: item.hlsUrls }, message.jobId, activeAbortController.signal,
+            percent => chrome.runtime.sendMessage({
+              type: "DINGGE_BILIBILI_PARTS_ZIP_PROGRESS", target: "background", jobId: message.jobId,
+              percent: startPercent + Math.round(50 * percent / 100 / items.length),
+              text: "正在合并 HLS 视频 " + (index + 1) + "… " + percent + "%",
+            }).catch(() => {}),
+          );
+          source = temporaryMedia.file || temporaryMedia.bytes;
         }
         const sourceSize = source ? sourceByteLength(source) : 0;
         if (!sourceSize) throw new Error("该分P没有返回可打包的视频数据。");
         if (sourceSize > BILIBILI_SINGLE_PART_LIMIT) {
           throw new Error("单个分P超过 700 MB，浏览器内存不足以安全生成 ZIP。");
         }
-        const outputName = replaceExtension(item.name, "mp4");
+        const outputName = replaceExtension(item.name, temporaryMedia?.extension || "mp4");
+        const hasAudio = await checkPackagedTracks(source, item.checkAudio);
+        writing = true;
         if (
           zipWriter.entryCount &&
           zipWriter.projectedSize(outputName, sourceSize) > BILIBILI_ZIP_CHUNK_LIMIT
@@ -1367,8 +1634,14 @@ async function runBilibiliPartsZipJob(message) {
         }
         await zipWriter.add(outputName, source, activeAbortController.signal);
         successCount += 1;
+        report.push("已写入视频 " + outputName + "（" + sourceSize + " 字节）");
+        if (item.checkAudio) {
+          report.push(hasAudio ? "已验证音频轨及音频数据" : "未获取音频或无法验证音频数据");
+          if (!hasAudio) missing.push("音频");
+        }
+        pendingAttachments.push({ outputName, attachments: item.attachments || [] });
       } catch (error) {
-        if (activeAbortController.signal.aborted) throw error;
+        if (writing || activeAbortController.signal.aborted) throw error;
         failures.push(
           `${item.title || item.name || `分P ${index + 1}`}：${error?.message || "读取或合并失败"}`,
         );
@@ -1377,47 +1650,36 @@ async function runBilibiliPartsZipJob(message) {
       }
     }
 
-    for (const attachment of Array.isArray(message.attachments)
-      ? message.attachments
-      : []) {
-      try {
-        let source;
-        if (typeof attachment.text === "string") {
-          source = new TextEncoder().encode(attachment.text);
-        } else if (/^https?:/i.test(attachment.url || "")) {
-          const response = await fetchWithTimeout(
-            attachment.url,
-            { credentials: "include", cache: "force-cache" },
-            30000,
-            activeAbortController.signal,
-          );
-          if (!response.ok) continue;
-          source = await response.blob();
-        }
-        const sourceSize = source ? sourceByteLength(source) : 0;
-        if (!sourceSize) continue;
-        if (sourceSize > BILIBILI_SINGLE_PART_LIMIT) continue;
-        if (
-          zipWriter.entryCount &&
-          zipWriter.projectedSize(attachment.name, sourceSize) >
-            BILIBILI_ZIP_CHUNK_LIMIT
-        ) {
-          await downloadArchive(false);
-        }
-        if (
-          zipWriter.projectedSize(attachment.name, sourceSize) >
-          BILIBILI_ZIP_CHUNK_LIMIT
-        ) continue;
-        await zipWriter.add(attachment.name, source, activeAbortController.signal);
-      } catch {
-        // Optional attachments do not stop the video ZIP.
-      }
-    }
-
     if (!successCount) {
       throw new Error(
         `所选分P均无法读取或合并。${failures.length ? ` ${failures.slice(0, 3).join("；")}` : ""}`,
       );
+    }
+    const writeExtra = async (name, source) => {
+      if (zipWriter.projectedSize(name, sourceByteLength(source)) > BILIBILI_ZIP_CHUNK_LIMIT) {
+        await downloadArchive(false);
+      }
+      await zipWriter.add(name, source, activeAbortController.signal);
+    };
+    for (const { outputName, attachments } of pendingAttachments) {
+      if (attachments.length) report.push("", outputName + " 的附件");
+      for (const attachment of attachments) {
+        let file;
+        try {
+          file = await readBilibiliAttachment(attachment, activeAbortController.signal);
+        } catch (error) {
+          if (activeAbortController.signal.aborted) throw error;
+          missing.push(attachment.label);
+          report.push("未获取 " + attachment.label + " · " + (error?.message || "读取失败"));
+          continue;
+        }
+        await writeExtra(file.name, file.source);
+        report.push("已写入 " + file.name + "（" + file.detail + "）");
+      }
+    }
+    if (failures.length) report.push("", "未打包视频", ...failures);
+    if (items.some(item => item.checkAudio || item.attachments?.length) || failures.length) {
+      await writeExtra("获取结果.txt", new TextEncoder().encode("\uFEFF" + report.join("\r\n")));
     }
     chrome.runtime
       .sendMessage({
@@ -1437,6 +1699,57 @@ async function runBilibiliPartsZipJob(message) {
   }
 }
 
+async function readHlsCandidates(item, jobId, signal, onProgress) {
+  let hls;
+  let candidateError;
+  const candidates = [...new Set([...(item.urls || []), item.url].filter(Boolean))];
+  for (const candidate of candidates) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const refreshedPlaylist =
+          attempt > 0
+            ? await fetchHlsPlaylistViaTab(
+                Number(item.tabId || 0),
+                candidate,
+                signal,
+              )
+            : null;
+        hls = await fetchHlsVideo(
+          candidate,
+          onProgress,
+          signal,
+          refreshedPlaylist ||
+            (attempt === 0 && item.prefetchedPlaylist?.sourceUrl === candidate
+              ? item.prefetchedPlaylist
+              : null),
+          Number(item.tabId || 0),
+          jobId,
+          item.byteLimit,
+        );
+        break;
+      } catch (error) {
+        candidateError = error;
+        if (signal.aborted) throw error;
+        const retryable = /HLS 分片 \d+ 读取失败（(?:404|412)）/.test(
+          String(error?.message || ""),
+        );
+        if ((!retryable && !/HLS 分片 \d+ 读取失败（(?:401|403)）/.test(error?.message)) || attempt >= 2) break;
+        chrome.runtime.sendMessage({
+          type: "DINGGE_HLS_PROGRESS",
+          target: "background",
+          jobId,
+          percent: Math.max(3, attempt * 2 + 3),
+          text: `分片地址已失效，正在刷新播放列表并重试 ${attempt + 1}/2…`,
+        }).catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+      }
+    }
+    if (hls) break;
+  }
+  if (!hls) throw candidateError || new Error("HLS 播放列表均无法读取。");
+  return hls;
+}
+
 async function runHlsDownloadJob(message) {
   if (busy) throw new Error("已有一个后台媒体任务正在运行，请等待它完成。");
   busy = true;
@@ -1448,64 +1761,21 @@ async function runHlsDownloadJob(message) {
     for (let position = 0; position < message.items.length; position += 1) {
       const item = message.items[position];
       try {
-        let hls;
-        let candidateError;
-        const candidates = [...new Set([...(item.urls || []), item.url].filter(Boolean))];
-        for (const candidate of candidates) {
-          for (let attempt = 0; attempt < 3; attempt += 1) {
-            try {
-              const refreshedPlaylist =
-                attempt > 0
-                  ? await fetchHlsPlaylistViaTab(
-                      Number(item.tabId || 0),
-                      candidate,
-                      activeAbortController.signal,
-                    )
-                  : null;
-              hls = await fetchHlsVideo(
-                candidate,
-                (segment, total) => {
-                  chrome.runtime
-                    .sendMessage({
-                      type: "DINGGE_HLS_PROGRESS",
-                      target: "background",
-                      jobId: message.jobId,
-                      percent: Math.round(
-                        ((position + segment / total) / message.items.length) * 95,
-                      ),
-                      text: `正在合并第 ${position + 1}/${message.items.length} 个视频：${segment + 1}/${total} 分片`,
-                    })
-                    .catch(() => {});
-                },
-                activeAbortController.signal,
-                refreshedPlaylist ||
-                  (attempt === 0 && item.prefetchedPlaylist?.sourceUrl === candidate
-                    ? item.prefetchedPlaylist
-                    : null),
-                Number(item.tabId || 0),
-                message.jobId,
-              );
-              break;
-            } catch (error) {
-              candidateError = error;
-              if (activeAbortController.signal.aborted) throw error;
-              const retryable = /HLS 分片 \d+ 读取失败（(?:404|412)）/.test(
-                String(error?.message || ""),
-              );
-              if (!retryable || attempt >= 2) break;
-              chrome.runtime.sendMessage({
+        const hls = await readHlsCandidates(item, message.jobId, activeAbortController.signal,
+          percent => {
+            chrome.runtime
+              .sendMessage({
                 type: "DINGGE_HLS_PROGRESS",
                 target: "background",
                 jobId: message.jobId,
-                percent: Math.max(3, attempt * 2 + 3),
-                text: `分片地址已失效，正在刷新播放列表并重试 ${attempt + 1}/2…`,
-              }).catch(() => {});
-              await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
-            }
-          }
-          if (hls) break;
-        }
-        if (!hls) throw candidateError || new Error("HLS 播放列表均无法读取。");
+                percent: Math.round(
+                  ((position + percent / 100) / message.items.length) * 95,
+                ),
+                text: `正在合并第 ${position + 1}/${message.items.length} 个视频… ${percent}%`,
+              })
+              .catch(() => {});
+          },
+        );
         const blob = hls.file || new Blob([hls.bytes], {
           type: hls.extension === "mp4" ? "video/mp4" : "video/mp2t",
         });
@@ -1554,6 +1824,7 @@ async function runHlsDownloadJob(message) {
       jobId: message.jobId,
       successCount,
       failedCount: message.items.length - successCount,
+      failureSummary: lastError?.message,
     });
   } finally {
     busy = false;

@@ -1661,6 +1661,19 @@ body {
   font-weight: 700;
 }
 
+.bili-extras label:has(input:disabled),
+.bili-settings-grid select:disabled {
+  background: #e8e8e6;
+  color: #626663;
+  cursor: not-allowed;
+}
+
+#biliAvailability {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
 .bili-extras input {
   width: 14px;
   height: 14px;

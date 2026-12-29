@@ -24,6 +24,7 @@
   let extensionContextValid = true;
   let imageFilterLevel = "standard";
   const mediaFileSizeCache = new Map();
+  const hlsTabReads = new Map();
 
   function hasExtensionContext() {
     if (!extensionContextValid) return false;
@@ -861,6 +862,8 @@
         .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:20px}.grid label{display:grid;gap:8px;font-size:11px;font-weight:800}
         .checks{display:flex;flex-wrap:wrap;gap:8px;margin:9px 0 20px}.checks label{display:flex;align-items:center;gap:6px;padding:9px 11px;border:1px solid var(--line);border-radius:7px;background:rgba(255,255,255,.62);font-size:11px;font-weight:700;cursor:pointer}
         .checks label:hover{border-color:var(--ink)}.checks input{accent-color:var(--ink);width:15px;height:15px}.status{min-height:20px;color:#a43e2d;font-size:11px;margin-bottom:8px}
+        .checks label:has(input:disabled),select:disabled{background:#e8e8e6;color:#626663;cursor:not-allowed}
+        .availability{color:var(--muted);font-size:11px;line-height:1.4}
         .parts{margin:0 0 18px;padding:12px;border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.72)}.parts[hidden]{display:none}.parts-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:9px}.parts-head strong{font-size:13px}.parts-toggle{height:30px;padding:0 11px;border:1px solid var(--line);border-radius:6px;background:white;color:var(--ink);font-size:11px;font-weight:800;cursor:pointer}.part-list{max-height:190px;overflow:auto;display:grid;gap:6px;padding-right:3px}.part-item{min-height:42px;display:grid;grid-template-columns:auto 42px minmax(0,1fr) auto;align-items:center;gap:8px;padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:white;color:var(--ink);cursor:pointer}.part-item:hover{border-color:var(--ink)}.part-item.current{border-color:var(--ink);box-shadow:inset 4px 0 0 var(--acid)}.part-item input{width:15px;height:15px;margin:0;accent-color:var(--ink)}.part-number{color:var(--ink);font:800 11px/1 "Courier New",monospace}.part-name{min-width:0;overflow:hidden;font-size:12px;font-weight:700;text-overflow:ellipsis;white-space:nowrap}.part-meta{display:grid;justify-items:end;gap:3px;color:var(--muted);font:700 11px/1 "Courier New",monospace}.part-size{color:var(--ink);font-weight:800}.parts-note{display:block;margin-top:9px;color:var(--muted);font-size:11px;line-height:1.45}
         footer{display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap}.button{height:42px;border-radius:7px;padding:0 20px;font:800 12px Arial,"Microsoft YaHei",sans-serif;cursor:pointer}
         .cancel{border:1px solid var(--line);background:white;color:var(--ink)}.confirm{border:1px solid var(--ink);background:var(--acid);color:var(--ink);box-shadow:3px 3px 0 var(--ink)}.confirm:disabled{opacity:.55;cursor:wait}
@@ -890,6 +893,7 @@
               <label><input id="cover" type="checkbox">封面</label>
               <label><input id="danmaku" type="checkbox">XML 弹幕</label>
             </div>
+            <div class="availability" role="status" hidden></div>
             <div class="status" aria-live="polite"></div>
             <footer><button class="button cancel" type="button">取消</button><button class="button package-parts" type="button" disabled>打包下载视频</button><button class="button confirm" type="submit">下载当前视频</button></footer>
           </form>
@@ -907,9 +911,7 @@
     $("#audio").checked = hasSavedDialogSettings
       ? settings.biliDownloadAudio !== false
       : true;
-    $("#srt").checked = hasSavedDialogSettings
-      ? settings.biliDownloadSrt === true
-      : true;
+    $("#srt").checked = settings.biliDownloadSrt === true;
     $("#ass").checked = hasSavedDialogSettings && settings.biliDownloadAss === true;
     $("#cover").checked = hasSavedDialogSettings && settings.biliDownloadCover === true;
     $("#danmaku").checked =
@@ -970,10 +972,24 @@
       [...shadow.querySelectorAll(".part-item input:checked")]
         .map((input) => Number(input.value))
         .filter((cid) => cid > 0);
+    let starting = false;
+    $(".confirm").disabled = true;
+    for (const input of shadow.querySelectorAll(".checks input")) input.disabled = true;
+    const options = createBiliOptions({
+      inputs: [$("#audio"), $("#srt"), $("#ass"), $("#cover"), $("#danmaku")],
+      audioQuality: $("#audioQuality"), status: $(".availability"),
+      request: cids => safeRuntimeSendMessage({
+        type: "DINGGE_GET_BILIBILI_EXTRAS", target: "background", cids, quality: $("#quality").value,
+      }),
+      refresh: () => updatePartSelection(),
+    });
     const updatePartSelection = () => {
-      const selectedCount = selectedPartCids().length;
+      const selected = selectedPartCids();
+      options.update(selected);
+      $(".confirm").disabled = starting || options.pending;
+      const selectedCount = selected.length;
       const packageButton = $(".package-parts");
-      packageButton.disabled = selectedCount === 0 || availableParts.length < 2;
+      packageButton.disabled = selectedCount === 0 || $(".confirm").disabled;
       packageButton.textContent = selectedCount
         ? `打包下载视频（${selectedCount}）`
         : "打包下载视频";
@@ -982,8 +998,9 @@
         selectedCount === selectableCount ? "取消全选" : "全选";
     };
     const renderPartList = (partList) => {
-      availableParts = Array.isArray(partList?.parts) ? partList.parts : [];
-      if (!availableParts.length) return;
+      if (!partList?.parts?.length || availableParts.length) return;
+      availableParts = partList.parts;
+      options.reset(partList, location.href);
       const listKind = String(partList?.kind || "single");
       const currentPage = Math.max(
         1,
@@ -998,7 +1015,7 @@
         const checkbox = document.createElement("input");
         checkbox.type = "checkbox";
         checkbox.value = String(part.cid);
-        checkbox.checked = false;
+        checkbox.checked = availableParts.length === 1;
         const number = document.createElement("span");
         number.className = "part-number";
         number.textContent =
@@ -1028,9 +1045,7 @@
       });
       $(".parts").hidden = false;
       $(".parts-note").textContent =
-        availableParts.length > 50
-          ? `已读取 ${availableParts.length} 个视频；当前单次最多选择 50 个，总大小上限 800 MB。`
-          : "所选视频将按顺序无损合并，并生成一个 ZIP；单次最多 50 个，总大小上限 800 MB。";
+        "最多选择 50 个视频。勾选字幕、封面或弹幕后，下载当前视频也会生成 ZIP。";
       updatePartSelection();
       updateRenderedPartSizes();
     };
@@ -1096,6 +1111,10 @@
       .then((response) => {
         if (!host.isConnected) return;
         renderPartList(response?.partList);
+        if (!availableParts.length) {
+          qualityStatus.textContent = "未读取到视频列表，请刷新视频页后重试。";
+          return;
+        }
         const available = new Set(
           (response?.availableQualities || []).map((value) => String(value)),
         );
@@ -1157,10 +1176,8 @@
           response.availableCodecs,
           "由当前媒体流决定",
         );
-        if (!hasAudioOptions) {
-          $("#audio").checked = false;
-          $("#audio").disabled = true;
-        }
+        $("#audioQuality").dataset.unavailable = String(!hasAudioOptions);
+        $("#audioQuality").disabled = !hasAudioOptions || $("#audio").disabled;
         qualityStatus.textContent =
           `原视频支持 ${select.options.length} 档清晰度；列表已只保留可用画质`;
         void refreshPartSizes();
@@ -1202,6 +1219,8 @@
       if (event.target === $(".mask")) close();
     });
     const startDownload = async (packageParts = false) => {
+      if (starting || options.pending || !availableParts.length) return;
+      starting = true;
       const confirm = $(".confirm");
       const packageButton = $(".package-parts");
       const status = $(".status");
@@ -1225,6 +1244,7 @@
           pageUrl: location.href,
           packageParts,
           partCids,
+          disabledSettings: options.disabledSettings(),
           settings: {
             biliQuality: $("#quality").value,
             biliAudioQuality: $("#audioQuality").value,
@@ -1245,7 +1265,7 @@
         status.textContent = redactSensitiveDisplayText(
           error?.message || "无法启动 B站下载。",
         );
-        confirm.disabled = false;
+        starting = false;
         updatePartSelection();
       }
     };
@@ -3671,6 +3691,8 @@
       if (!liveScanEnabled) return;
       const additions = [];
       entries.forEach((entry) => {
+        if (entry.responseStatus >= 400 || (entry.initiatorType === "fetch" &&
+            entry.startTime >= (hlsTabReads.get(entry.name) ?? Infinity))) return;
         const resourceType = videoResourceType(entry.name);
         if (resourceType) {
           addVideo(
@@ -3711,6 +3733,18 @@
   }
 
   safeAddRuntimeMessageListener((message, _sender, sendResponse) => {
+    if (message?.type === "DINGGE_HLS_TAB_READ") {
+      const start = performance.now();
+      for (const url of message.urls) {
+        hlsTabReads.set(url, start);
+        setTimeout(() => {
+          if (hlsTabReads.get(url) === start) hlsTabReads.delete(url);
+        }, 30000);
+      }
+      sendResponse({ received: true });
+      return;
+    }
+
     if (message?.type === "DINGGE_GET_DOUYIN_VIDEO") {
       if (!isDouyinHostname()) {
         sendResponse({

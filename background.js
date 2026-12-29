@@ -308,10 +308,15 @@ function bilibiliDashRole(rawUrl, contentType = "") {
   try {
     const url = new URL(rawUrl);
     if (!/(^|\.)bilivideo\.(?:com|cn)$/i.test(url.hostname)) return "";
-    const mime = `${url.searchParams.get("mime") || ""} ${contentType}`.toLowerCase();
-    if (!/\.m4s$/i.test(url.pathname) && !/audio|video/.test(mime)) return "";
+    if (/\.(?:m3u8|ts|cmfv|cmfa)$/i.test(url.pathname) || /mpegurl|mp2t/i.test(contentType)) return "";
+    const declaredMime = (url.searchParams.get("mime") || "").toLowerCase();
+    if (declaredMime.includes("audio")) return "audio";
+    if (declaredMime.includes("video")) return "video";
+    const trackName = biliDashTrackName(rawUrl);
+    if (/-302\d{2}\.m4s$/i.test(trackName)) return "audio";
+    const mime = contentType.toLowerCase();
     if (mime.includes("audio")) return "audio";
-    if (mime.includes("video")) return "video";
+    if (trackName || mime.includes("video")) return "video";
     return "";
   } catch {
     return "";
@@ -336,13 +341,18 @@ async function publishBilibiliDash(details, role) {
 
   const items = await getNetworkMedia(details.tabId);
   const changedMedia = [];
+  const cid = biliDashTrackCid(details.url);
+  const matchesPart = (url) => {
+    const otherCid = biliDashTrackCid(url);
+    return !cid || !otherCid || cid === otherCid;
+  };
   if (role === "video") {
     const media = {
       url: details.url,
       kind: "video",
       streamType: "dash-video",
       source: "bilibili-dash",
-      audioUrl: state.audioUrls[0] || "",
+      audioUrl: state.audioUrls.find(matchesPart) || "",
       fallbackUrl: "",
       width: 0,
       height: 0,
@@ -354,7 +364,7 @@ async function publishBilibiliDash(details, role) {
     changedMedia.push(media);
   } else {
     items.forEach((item, index) => {
-      if (item.source !== "bilibili-dash" || item.audioUrl === details.url) return;
+      if (item.source !== "bilibili-dash" || item.audioUrl === details.url || !matchesPart(item.url)) return;
       items[index] = { ...item, audioUrl: details.url };
       changedMedia.push(items[index]);
     });
@@ -427,6 +437,7 @@ function detectNetworkMediaCandidate(rawUrl, forcedType = "") {
 }
 
 async function publishNetworkMedia(details, forcedType = "") {
+  if (hlsTabReads.has(details.tabId + ":" + details.url)) return;
   if (
     ((!liveScanSettingLoaded || !liveScanEnabled) &&
       !hasActiveSecretCapture(details.tabId)) ||
@@ -2258,7 +2269,7 @@ async function readDouyinContentVideoFromTab(tab) {
     }
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ["i18n.js", "content.js"],
+      files: ["i18n.js", "bili-options.js", "content.js"],
     });
     response = await chrome.tabs.sendMessage(tab.id, {
       type: "DINGGE_GET_DOUYIN_VIDEO",
@@ -2469,78 +2480,42 @@ async function downloadDouyinVideo(
   };
 }
 
+// A playlist or segment fetched by the extension in page context must not
+// be auto-selected as another standalone video.
+const hlsTabReads = new Map();
+
+async function beginHlsTabRead(tabId, urls) {
+  // The page's PerformanceObserver also sees these fetches.
+  await chrome.tabs?.sendMessage(tabId, { type: "DINGGE_HLS_TAB_READ", urls }).catch(() => {});
+  const keys = urls.map(url => tabId + ":" + url);
+  for (const key of keys) hlsTabReads.set(key, (hlsTabReads.get(key) || 0) + 1);
+  return () => {
+    for (const key of keys) {
+      const count = hlsTabReads.get(key) - 1;
+      if (count) hlsTabReads.set(key, count);
+      else hlsTabReads.delete(key);
+    }
+  };
+}
+
 async function fetchHlsPlaylistFromTab(tabId, rawUrl) {
   if (!tabId || !/^https?:\/\//i.test(String(rawUrl || ""))) return null;
+  const finish = await beginHlsTabRead(tabId, [rawUrl]);
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
+      // Return one manifest intact. Only the offscreen resolver selects variants and audio groups.
       func: async (sourceUrl) => {
-        const resolveResourceUrl = (value, baseUrl) => {
-          const base = new URL(baseUrl);
-          const resolved = new URL(String(value || "").trim(), base);
-          if (resolved.origin === base.origin && base.search) {
-            for (const [key, parameterValue] of base.searchParams) {
-              if (!resolved.searchParams.has(key)) {
-                resolved.searchParams.append(key, parameterValue);
-              }
-            }
-          }
-          return resolved.href;
-        };
-        const resourceUrlCandidates = (value, baseUrl) => {
-          const standardUrl = new URL(String(value || "").trim(), baseUrl).href;
-          const inheritedUrl = resolveResourceUrl(value, baseUrl);
-          return [...new Set([standardUrl, inheritedUrl])];
-        };
-        let currentUrls = [sourceUrl];
-        for (let depth = 0; depth <= 4; depth += 1) {
-          let response;
-          let lastStatus = 0;
-          for (const currentUrl of currentUrls) {
-            try {
-              response = await fetch(currentUrl, {
-                credentials: "include",
-                cache: "no-store",
-                headers: {
-                  Accept: "application/vnd.apple.mpegurl, application/x-mpegURL, */*",
-                },
-              });
-              lastStatus = response.status;
-              if (response.ok) break;
-            } catch {
-              response = null;
-            }
-          }
-          if (!response?.ok) return { ok: false, status: lastStatus };
-          const text = await response.text();
-          if (!text.trimStart().startsWith("#EXTM3U") || text.length > 2_000_000) {
-            return { ok: false, status: 0 };
-          }
-          const playlistUrl = response.url || currentUrl;
-          const lines = text.split(/\r?\n/).map((line) => line.trim());
-          const variants = [];
-          for (let index = 0; index < lines.length; index += 1) {
-            if (!lines[index].startsWith("#EXT-X-STREAM-INF:")) continue;
-            const bandwidth = Number(
-              lines[index].match(/\bBANDWIDTH=(\d+)/i)?.[1] || 0,
-            );
-            const nextLine = lines
-              .slice(index + 1)
-              .find((line) => line && !line.startsWith("#"));
-            if (!nextLine) continue;
-            variants.push({
-              urls: resourceUrlCandidates(nextLine, playlistUrl),
-              bandwidth,
-            });
-          }
-          if (!variants.length) {
-            return { ok: true, sourceUrl, url: playlistUrl, text };
-          }
-          variants.sort((left, right) => right.bandwidth - left.bandwidth);
-          currentUrls = variants[0].urls;
-        }
-        return { ok: false, status: 0 };
+        const response = await fetch(sourceUrl, {
+          credentials: "include",
+          cache: "no-store",
+          headers: { Accept: "application/vnd.apple.mpegurl, application/x-mpegURL, */*" },
+        });
+        if (!response.ok) return null;
+        const text = await response.text();
+        if (!text.trimStart().startsWith("#EXTM3U") || text.length > 2_000_000) return null;
+        return { ok: true, sourceUrl, url: response.url || sourceUrl, text };
       },
       args: [String(rawUrl)],
     });
@@ -2548,6 +2523,8 @@ async function fetchHlsPlaylistFromTab(tabId, rawUrl) {
     return playlist?.ok && playlist.text ? playlist : null;
   } catch {
     return null;
+  } finally {
+    finish();
   }
 }
 
@@ -2558,6 +2535,7 @@ async function fetchHlsResourceFromTab(tabId, rawUrls, range = null) {
     .filter((url) => /^https?:\/\//i.test(url)))]
     .slice(0, 3);
   if (!urls.length) return { ok: false, status: 0 };
+  const finish = await beginHlsTabRead(tabId, urls);
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId },
@@ -2586,6 +2564,8 @@ async function fetchHlsResourceFromTab(tabId, rawUrls, range = null) {
               continue;
             }
             let bytes = new Uint8Array(await response.arrayBuffer());
+            if (/^(?:<!doctype|<html|<\?xml|#EXTM3U|\{\s*")/i.test(
+              String.fromCharCode(...bytes.subarray(0, 40)).trimStart())) continue;
             if (
               requestedRange &&
               response.status === 200 &&
@@ -2597,6 +2577,7 @@ async function fetchHlsResourceFromTab(tabId, rawUrls, range = null) {
               );
             }
             if (!bytes.length || bytes.length > 24 * 1024 * 1024) continue;
+            if (requestedRange && bytes.length !== requestedRange.length) continue;
             let binary = "";
             for (let offset = 0; offset < bytes.length; offset += 0x8000) {
               binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
@@ -2615,6 +2596,8 @@ async function fetchHlsResourceFromTab(tabId, rawUrls, range = null) {
     return results?.[0]?.result || { ok: false, status: 0 };
   } catch {
     return { ok: false, status: 0 };
+  } finally {
+    finish();
   }
 }
 
@@ -2711,13 +2694,22 @@ async function downloadSecretMediaInsidePage(
     }
     return { started: false, status: lastStatus };
   };
+  const checkHlsProtection = text => {
+    if (text.split(/\r?\n/).some(line =>
+      /^#EXT-X-(?:SESSION-)?KEY:/i.test(line.trim()) &&
+      !/(?:^|[:,])\s*METHOD=NONE\s*(?:,|$)/i.test(line))) {
+      throw new Error("检测到受保护的 HLS，未进行解密。");
+    }
+  };
   const readMediaPlaylist = async (sourceUrl) => {
     let currentUrls = [sourceUrl];
+    let requestedUrl = sourceUrl;
     for (let depth = 0; depth <= 4; depth += 1) {
       reportProgress(6 + depth * 2, "正在读取 m3u8 播放列表…");
       let response;
       let lastStatus = 0;
       for (const currentUrl of currentUrls) {
+        requestedUrl = currentUrl;
         try {
           response = await request(currentUrl, {
             headers: {
@@ -2735,7 +2727,8 @@ async function downloadSecretMediaInsidePage(
       if (!text.trimStart().startsWith("#EXTM3U")) {
         throw new Error("资源不是有效的 m3u8 播放列表。");
       }
-      const playlistUrl = response.url || currentUrl;
+      checkHlsProtection(text);
+      const playlistUrl = response.url || requestedUrl;
       const lines = text.split(/\r?\n/).map((line) => line.trim());
       const variants = [];
       for (let index = 0; index < lines.length; index += 1) {
@@ -2764,14 +2757,19 @@ async function downloadSecretMediaInsidePage(
       source: new media.UrlSource(sourceUrl, {
         requestInit: { credentials: "include", cache: "no-store" },
         parallelism: 4,
-        fetchFn: (inputValue, init = {}) =>
-          fetch(inputValue, {
-            ...init,
-            credentials: "include",
-            cache: "no-store",
-          }),
+        fetchFn: async (inputValue, init = {}) => {
+          const response = await request(inputValue, init);
+          // The library may load a different variant or a separate audio playlist.
+          const url = String(inputValue?.url || inputValue);
+          if (response.ok && (url === sourceUrl || /\.m3u8(?:[?#]|$)/i.test(url) ||
+              /mpegurl/i.test(response.headers.get("content-type") || ""))) {
+            checkHlsProtection(await response.clone().text());
+          }
+          return response;
+        },
       }),
-      formats: [new media.HlsInputFormat()],
+      // The HLS demuxer also needs the underlying MP4, MPEG-TS and audio segment formats.
+      formats: media.HLS_FORMATS,
     });
     const output = new media.Output({
       format: new media.Mp4OutputFormat(),
@@ -2813,11 +2811,6 @@ async function downloadSecretMediaInsidePage(
     for (const url of urls) {
       try {
         const playlist = await readMediaPlaylist(url);
-        if (playlist.lines.some(
-          (line) => line.startsWith("#EXT-X-KEY:") && !/METHOD=NONE(?:,|$)/i.test(line),
-        )) {
-          throw new Error("检测到受保护的 HLS，未进行解密。");
-        }
         try {
           const remuxed = await downloadHlsWithMediabunny(url, filename);
           if (remuxed?.started) return remuxed;
@@ -3426,6 +3419,7 @@ async function downloadContextMedia(info, tab, operationJobId = "") {
       jobId: hlsJobId,
       items: [{
         url,
+        tabId: tab.id,
         urls: hlsCandidates.length ? hlsCandidates : [url],
         name: mediaFilename({ url, kind }, 0),
       }],
@@ -3483,14 +3477,36 @@ async function bilibiliJsonFromTab(path, tabId) {
     target: { tabId },
     world: "MAIN",
     func: async (apiPath) => {
-      const origins = ["https://api.bilibili.com"];
+      const apiUrl = new URL(apiPath, "https://api.bilibili.com");
+      const candidates = [apiUrl.href];
       if (/(^|\.)bilibili\.com$/i.test(location.hostname)) {
-        origins.push(location.origin);
+        const cid = apiUrl.searchParams.get("cid");
+        const subtitleRequest = apiUrl.pathname === "/x/player/wbi/v2";
+        if (cid && (subtitleRequest ||
+            (apiUrl.pathname === "/x/player/playurl" && apiUrl.searchParams.get("fnval") === "4048"))) {
+          const bvid = apiUrl.searchParams.get("bvid");
+          const aid = apiUrl.searchParams.get("aid");
+          // Keep the player's signed URL intact and use it only for the same video part.
+          const playerRequests = performance.getEntriesByType("resource").slice().reverse();
+          for (const { name } of playerRequests) {
+            const url = new URL(name);
+            if (url.origin !== apiUrl.origin || url.pathname !== (subtitleRequest ? "/x/player/wbi/v2" : "/x/player/wbi/playurl")) continue;
+            if (url.searchParams.get("cid") !== cid) continue;
+            const matchesVideo = bvid
+              ? url.searchParams.get("bvid") === bvid
+              : aid && (url.searchParams.get("avid") || url.searchParams.get("aid")) === aid;
+            if (!matchesVideo || !url.searchParams.get("w_rid") || candidates.includes(name)) continue;
+            if (subtitleRequest) candidates.unshift(name);
+            else candidates.push(name);
+            if (candidates.length === 3) break;
+          }
+        }
+        candidates.push(new URL(apiPath, location.origin).href);
       }
-      let lastError = "";
-      for (const origin of [...new Set(origins)]) {
+      let firstError = "";
+      for (const url of new Set(candidates)) {
         try {
-          const response = await fetch(new URL(apiPath, origin).href, {
+          const response = await fetch(url, {
             credentials: "include",
             cache: "no-store",
             headers: { Accept: "application/json, text/plain, */*" },
@@ -3508,10 +3524,10 @@ async function bilibiliJsonFromTab(path, tabId) {
           }
           return { ok: true, payload };
         } catch (error) {
-          lastError = error?.message || String(error || "");
+          firstError ||= error?.message || String(error || "");
         }
       }
-      return { ok: false, error: lastError || "B站页面接口暂时不可用。" };
+      return { ok: false, error: firstError || "B站页面接口暂时不可用。" };
     },
     args: [path],
   });
@@ -3547,7 +3563,7 @@ async function bilibiliJson(path, tabId = 0) {
       }
       return unwrapBilibiliJson(await response.json());
     } catch (error) {
-      lastError = error;
+      lastError ||= error;
     }
   }
   throw pageError || lastError || new Error("B站接口暂时不可用。");
@@ -3921,6 +3937,8 @@ async function readBilibiliPartList(pageUrl, tabId = 0) {
         : parts.length > 1
           ? "multipart"
           : "single",
+    coverUrl: pgcSeason?.cover || view?.pic || "",
+    currentCid: Number(currentPgcEpisode?.cid || pageIdentity.cid || 0),
     maxSelectable: 50,
     total: parts.length,
     parts,
@@ -4054,59 +4072,127 @@ async function readBilibiliPartSizes(
 }
 
 async function collectBilibiliPartAttachments(resolved) {
+  const { preferences, baseName, bvid, aid, cid, tabId } = resolved;
   const attachments = [];
-  if (resolved.preferences.biliDownloadCover && resolved.coverUrl) {
+  if (preferences.biliDownloadCover) {
+    attachments.push({ label: "封面", name: baseName + ".cover.jpg", url: resolved.coverUrl });
+  }
+  if (preferences.biliDownloadDanmaku) {
     attachments.push({
-      name: `${resolved.baseName}.cover.jpg`,
-      url: resolved.coverUrl,
+      label: "XML 弹幕", name: baseName + ".danmaku.xml",
+      url: biliDanmakuUrl(cid),
     });
   }
-  if (resolved.preferences.biliDownloadDanmaku) {
-    attachments.push({
-      name: `${resolved.baseName}.danmaku.xml`,
-      url: `https://api.bilibili.com/x/v1/dm/list.so?oid=${resolved.cid}`,
-    });
-  }
-  if (
-    resolved.preferences.biliDownloadSrt ||
-    resolved.preferences.biliDownloadAss
-  ) {
+  const formats = [];
+  if (preferences.biliDownloadSrt) formats.push(["SRT", biliSubtitleSrt]);
+  if (preferences.biliDownloadAss) formats.push(["ASS", biliSubtitleAss]);
+  if (!formats.length) return attachments;
+
+  const id = bvid ? "bvid=" + encodeURIComponent(bvid) : "aid=" + aid;
+  let tracks = [];
+  let receivedList = false;
+  for (const endpoint of ["/x/player/v2", "/x/player/wbi/v2"]) {
     try {
-      const player = await bilibiliJson(
-        `/x/player/v2?bvid=${encodeURIComponent(resolved.bvid)}&cid=${resolved.cid}`,
-        resolved.tabId,
-      );
-      const tracks = player?.subtitle?.subtitles || [];
-      for (const [trackIndex, track] of tracks.entries()) {
-        const subtitleUrl = String(track.subtitle_url || "").replace(
-          /^\/\//,
-          "https://",
-        );
-        if (!subtitleUrl) continue;
-        const response = await fetch(subtitleUrl, { credentials: "include" });
-        if (!response.ok) continue;
-        const subtitle = await response.json();
-        const label = sanitizeFilename(
-          track.lan_doc || track.lan || `subtitle-${trackIndex + 1}`,
-        );
-        if (resolved.preferences.biliDownloadSrt) {
-          attachments.push({
-            name: `${resolved.baseName}.${label}.srt`,
-            text: biliSubtitleSrt(subtitle.body),
-          });
-        }
-        if (resolved.preferences.biliDownloadAss) {
-          attachments.push({
-            name: `${resolved.baseName}.${label}.ass`,
-            text: biliSubtitleAss(subtitle.body),
-          });
-        }
-      }
+      const player = await bilibiliJson(endpoint + "?" + id + "&cid=" + cid, tabId);
+      if (!Array.isArray(player?.subtitle?.subtitles)) continue;
+      receivedList = true;
+      tracks = player.subtitle.subtitles;
+      if (tracks.some(track => track?.subtitle_url)) break;
     } catch {
-      // A missing subtitle track must not stop the selected videos.
+      // Some players only expose subtitles on one of these endpoints.
+    }
+  }
+  if (!tracks.length) {
+    for (const [label] of formats) {
+      attachments.push({ label, error: receivedList ? "当前会话未返回字幕轨" : "未能读取字幕列表" });
+    }
+  }
+  const usedLabels = new Set();
+  for (const [index, track] of tracks.entries()) {
+    const language = sanitizeFilename(track?.lan_doc || track?.lan || "subtitle-" + (index + 1));
+    let suffix = language;
+    for (let i = 2; usedLabels.has(suffix.toLowerCase()); i++) suffix = language + "-" + i;
+    usedLabels.add(suffix.toLowerCase());
+    let cues;
+    let error = "字幕地址不可用";
+    const url = String(track?.subtitle_url || "").replace(/^\/\//, "https://");
+    if (/^https?:\/\//i.test(url)) {
+      try {
+        const response = await fetch(url, { credentials: "include", signal: AbortSignal.timeout(20000) });
+        if (response.ok) {
+          const subtitle = await response.json();
+          cues = Array.isArray(subtitle?.body) && subtitle.body.filter(line =>
+            Number.isFinite(line?.from) && line.from >= 0 &&
+            Number.isFinite(line.to) && line.to > line.from &&
+            typeof line.content === "string" && line.content.trim());
+          error = "没有有效字幕台词";
+        } else {
+          error = "字幕请求失败（HTTP " + response.status + "）";
+        }
+      } catch {
+        error = "字幕读取或解析失败";
+      }
+    }
+    for (const [label, convert] of formats) {
+      attachments.push(cues?.length
+        ? { label, name: baseName + "." + suffix + "." + label.toLowerCase(),
+            text: convert(cues), count: cues.length }
+        : { label, error: suffix + " · " + error });
     }
   }
   return attachments;
+}
+
+async function checkBilibiliExtras(part, list, tabId, quality) {
+  const bvid = part.bvid || list.bvid;
+  const aid = part.aid || list.aid;
+  const cid = part.cid;
+  const probeAudio = async () => {
+    const play = normalizeBilibiliPlayData(await bilibiliJson(buildBilibiliPlayPath({
+      bvid, aid, cid, isPgc: list.isPgc, epId: part.epId, seasonId: part.seasonId, session: list.session,
+    }, quality), tabId));
+    const audio = [...(play?.dash?.audio || []), ...(play?.dash?.dolby?.audio || []), play?.dash?.flac?.audio];
+    const urls = audio.flatMap(biliStreamUrls);
+    if (!urls.length) return false;
+    return (await findFirstWorkingVideoUrl(urls)) ? true : null;
+  };
+  const probeCover = async () => {
+    let cover = list.coverUrl;
+    if (!list.isPgc && list.kind === "season" && bvid !== list.bvid) {
+      const view = await bilibiliJson("/x/web-interface/view?bvid=" + encodeURIComponent(bvid), tabId);
+      cover = view?.pic;
+    }
+    if (!cover) return false;
+    const response = await fetch(String(cover).replace(/^\/\//, "https://"), {
+      credentials: "include", signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) return null;
+    const image = await createImageBitmap(await response.blob());
+    image.close();
+    return true;
+  };
+  const probeSubtitles = async () => {
+    const files = await collectBilibiliPartAttachments({
+      bvid, aid, cid, tabId, baseName: "probe", preferences: { biliDownloadSrt: true },
+    });
+    if (files.some(file => file.count > 0)) return true;
+    return files.every(file => /未返回字幕轨|没有有效字幕台词|字幕地址不可用/.test(file.error)) ? false : null;
+  };
+  const probeDanmaku = async () => {
+    const response = await fetch(biliDanmakuUrl(cid), { credentials: "include", signal: AbortSignal.timeout(8000) });
+    if (!response.ok) return null;
+    const xml = await response.text();
+    if (!/^\s*(?:<\?xml[^>]*>\s*)?<i(?:\s[^>]*)?\/?>/i.test(xml)) return null;
+    return /<d\s+[^>]*\bp=["'][^"']+["'][^>]*>\s*[^<\s][^<]*<\/d>/i.test(xml);
+  };
+  const [Audio, Srt, Cover, Danmaku] = await Promise.all(
+    [probeAudio, probeSubtitles, probeCover, probeDanmaku].map(probe => probe().catch(() => null)),
+  );
+  return { cid, Audio, Srt, Ass: Srt, Cover, Danmaku };
+}
+
+function biliDanmakuUrl(cid) {
+  return "https://api.bilibili.com/x/v1/dm/list.so?oid=" + cid;
 }
 
 function biliStreamUrl(stream) {
@@ -4144,23 +4230,29 @@ function collectM3u8Urls(value, result = new Set(), seen = new WeakSet(), depth 
 }
 
 function biliProgressiveStreams(playData) {
-  return Array.isArray(playData?.durl) ? playData.durl.filter(biliStreamUrl) : [];
+  return Array.isArray(playData?.durl)
+    ? playData.durl.filter(stream => biliStreamUrl(stream) && !/\.m3u8(?:$|[?#])/i.test(biliStreamUrl(stream)))
+    : [];
 }
 
 function biliDashTrackName(rawUrl) {
   try {
     const url = new URL(rawUrl);
     return /^https?:$/.test(url.protocol)
-      ? url.pathname.match(/\/(\d+-\d+-\d+\.m4s)$/i)?.[1] || ""
+      ? url.pathname.match(/\/(\d+(?:_[a-z0-9]+)?-\d+-\d+\.m4s)$/i)?.[1] || ""
       : "";
   } catch {
     return "";
   }
 }
 
+function biliDashTrackCid(url) {
+  return biliDashTrackName(url).match(/^\d+/)?.[0] || "";
+}
+
 function includeBiliCapturedTrack(urls, capturedUrl, cid) {
+  if (biliDashTrackCid(capturedUrl) !== String(cid)) return "";
   const name = biliDashTrackName(capturedUrl);
-  if (!name.startsWith(`${cid}-`)) return "";
   if (!urls.includes(capturedUrl) && urls.some((url) => biliDashTrackName(url) === name)) {
     urls.unshift(capturedUrl);
   }
@@ -4345,9 +4437,9 @@ function biliSubtitleAss(body) {
   );
 }
 
-async function downloadTextFile(text, filename, mime = "text/plain") {
+async function downloadTextFile(text, filename, mime = "application/octet-stream") {
   const url = `data:${mime};charset=utf-8,${encodeURIComponent(text)}`;
-  return chrome.downloads.download({
+  return downloadWithForcedFilename({
     url,
     filename: await downloadPath("媒体", filename),
     saveAs: false,
@@ -4487,7 +4579,7 @@ async function resolveBilibiliDownload(
   const identityQuery = bvid
     ? `bvid=${encodeURIComponent(bvid)}`
     : `aid=${aid}`;
-  const [rawPages, view, preferences] = await Promise.all([
+  const [rawPages, view, savedPreferences] = await Promise.all([
     bilibiliJson(`/x/player/pagelist?${identityQuery}`, resolvedTabId).catch(() => []),
     bilibiliJson(`/x/web-interface/view?${identityQuery}`, resolvedTabId).catch(
       () => null,
@@ -4504,6 +4596,7 @@ async function resolveBilibiliDownload(
       biliFilenameTemplate: "%title%",
     }),
   ]);
+  const preferences = { ...savedPreferences, ...pageIdentity.downloadSettings };
   const pages = Array.isArray(rawPages) ? rawPages : [];
   const pageInfo =
     (cid && pages.find((page) => Number(page.cid) === cid)) ||
@@ -4591,7 +4684,8 @@ async function resolveBilibiliDownload(
   ) {
     throw new Error("B站接口只返回了试看片段；当前页面会话未取得完整播放权限。");
   }
-  if (!hlsUrls.length && !biliStreamUrl(dashVideo) && !biliStreamUrl(progressiveVideo)) {
+  if (!hlsUrls.length && !biliStreamUrl(dashVideo) && !biliStreamUrl(progressiveVideo) &&
+      biliDashTrackCid(pageIdentity.capturedDash?.url) !== String(cid)) {
     throw new Error("B站没有返回可下载的 DASH 或 MP4 视频流。");
   }
 
@@ -4743,7 +4837,7 @@ async function resolveBilibiliDownload(
     hlsUrl: hlsUrls[0] || "",
     hlsUrls,
     videoUrl: verifiedVideoUrl,
-    videoUrls: videoCandidates,
+    videoUrls: verifiedVideoUrl ? videoCandidates : [],
     audioUrl: verifiedAudioUrl,
     audioUrls: selectedAudioCandidates,
     videoExtension: usingProgressive ? "mp4" : "video.m4s",
@@ -4770,6 +4864,7 @@ async function downloadBilibiliFromPage(
   try {
     const pageIdentity = await readBilibiliPageIdentity(tabId);
     pageIdentity.capturedDash = fallbackItem;
+    pageIdentity.downloadSettings = requestOptions.settings;
     if (String(requestOptions.title || "").trim()) {
       pageIdentity.currentVideoTitle = String(requestOptions.title).trim();
       pageIdentity.title = String(requestOptions.title).trim();
@@ -4881,6 +4976,7 @@ async function downloadBilibiliFromPage(
       items: [{
         url: resolved.hlsUrl,
         urls: resolved.hlsUrls,
+        tabId,
         name: `${resolved.baseName}.mp4`,
       }],
     }, operationJobId);
@@ -5038,24 +5134,26 @@ async function downloadBilibiliContextVideo(tab, jobId, requestOptions = {}) {
 async function packageBilibiliParts(tab, jobId, requestOptions = {}) {
   const pageUrl = String(requestOptions.pageUrl || tab.url || "");
   const partList = await readBilibiliPartList(pageUrl, tab.id);
-  if (partList.parts.length < 2) {
-    throw new Error("当前视频没有可打包的分P列表。");
+  const requestedCids = new Set((requestOptions.partCids || []).map(Number).filter(cid => cid > 0));
+  const page = Math.max(1, Number(new URL(pageUrl).searchParams.get("p")) || 1);
+  const selectedParts = requestOptions.currentOnly
+    ? [partList.parts.length === 1 ? partList.parts[0] :
+        partList.kind === "season"
+          ? partList.parts.find(part => part.cid === partList.currentCid) ||
+            partList.parts.find(part => part.bvid && part.bvid === partList.bvid)
+          : partList.parts.find(part => part.page === page)].filter(Boolean)
+    : partList.parts.filter(part => requestedCids.has(part.cid));
+  if (!requestOptions.currentOnly && selectedParts.length !== requestedCids.size) {
+    throw new Error("视频列表已变化，请重新扫描后选择。");
   }
-  const requestedCids = new Set(
-    (Array.isArray(requestOptions.partCids) ? requestOptions.partCids : [])
-      .map(Number)
-      .filter((cid) => cid > 0),
-  );
-  const selectedParts = partList.parts.filter(
-    (part) => !requestedCids.size || requestedCids.has(part.cid),
-  );
   if (!selectedParts.length) throw new Error("请至少选择一个分P视频。");
   if (selectedParts.length > 50) {
     throw new Error("一次最多打包 50 个分P，请减少选择后重试。");
   }
 
   const resolvedItems = [];
-  const attachments = [];
+  const captured = (await collectTabMedia(tab.id).catch(() => []))
+    .filter(item => item.streamType === "dash-video");
   const resolutionFailures = [];
   for (const [index, part] of selectedParts.entries()) {
     await assertActiveJob(jobId);
@@ -5075,11 +5173,19 @@ async function packageBilibiliParts(tab, jobId, requestOptions = {}) {
           session: partList.session,
           isPgc: Boolean(part.epId || partList.isPgc),
           currentVideoTitle: part.title || partList.title,
+          titleOverride: requestOptions.currentOnly ? requestOptions.title : "",
+          downloadSettings: requestOptions.settings,
+          capturedDash: captured.find(item => biliDashTrackCid(item.url) === String(part.cid)),
         },
         false,
         tab.id,
       );
+      if (Number(resolved.cid) !== part.cid) throw new Error("播放流与所选视频不一致，请重新扫描。");
+      if (selectedParts.length > 1) resolved.baseName = "P" + part.page + "-" + resolved.baseName;
       resolvedItems.push({
+        tabId: tab.id,
+        checkAudio: resolved.preferences.biliDownloadAudio !== false,
+        attachments: await collectBilibiliPartAttachments(resolved),
         name: `${resolved.baseName}.mp4`,
         videoUrls: [resolved.videoUrl, ...(resolved.videoUrls || [])].filter(Boolean),
         audioUrls:
@@ -5091,7 +5197,7 @@ async function packageBilibiliParts(tab, jobId, requestOptions = {}) {
         page: part.page,
         title: resolved.title,
       });
-      attachments.push(...(await collectBilibiliPartAttachments(resolved)));
+
     } catch (error) {
       resolutionFailures.push(
         `P${part.page} ${part.title}：${error?.message || "解析失败"}`,
@@ -5109,7 +5215,6 @@ async function packageBilibiliParts(tab, jobId, requestOptions = {}) {
     {
       jobId,
       items: resolvedItems,
-      attachments,
       selectedCount: selectedParts.length,
       resolutionFailures,
     },
@@ -5187,6 +5292,7 @@ async function downloadGalleryMedia(message) {
     }
     if (kind === "video" && isHls) {
       hlsItems.push({
+        tabId: message.tabId,
         url,
         urls: [...new Set([url, fallbackUrl].filter(Boolean))],
         name,
@@ -5452,7 +5558,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
           biliAudioQuality: "30280",
           biliCodec: "avc",
           biliDownloadAudio: true,
-          biliDownloadSrt: true,
+          biliDownloadSrt: false,
           biliDownloadAss: false,
           biliDownloadCover: false,
           biliDownloadDanmaku: false,
@@ -5663,10 +5769,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  // A pinned extension window has its own tab. Content scripts must stay bound to their sender tab.
+  const biliSourceTab = async () => {
+    if (sender.tab && !sender.url?.startsWith(chrome.runtime.getURL(""))) return sender.tab;
+    const id = Number(message.tabId || 0);
+    return id ? chrome.tabs.get(id) : null;
+  };
+
+  if (message.type === "DINGGE_GET_BILIBILI_EXTRAS") {
+    (async () => {
+      const tab = await biliSourceTab();
+      if (!tab?.id || !/(^|\.)bilibili\.com$/i.test(new URL(tab.url).hostname)) return [];
+      const list = await readBilibiliPartList(tab.url, tab.id);
+      const cids = new Set((message.cids || []).slice(0, 50).map(Number));
+      const parts = list.parts.filter(part => cids.has(part.cid));
+      const rows = [];
+      for (let i = 0; i < parts.length; i += 3) {
+        rows.push(...await Promise.all(parts.slice(i, i + 3).map(part =>
+          checkBilibiliExtras(part, list, tab.id, Number(message.quality) || 80))));
+      }
+      return rows;
+    })().then(sendResponse, () => sendResponse([]));
+    return true;
+  }
+
   if (message.type === "DINGGE_GET_BILIBILI_PARTS") {
     (async () => {
-      const tabId = Number(sender.tab?.id || message.tabId || 0);
-      const tab = sender.tab || (tabId ? await chrome.tabs.get(tabId) : null);
+      const tab = await biliSourceTab();
+      const tabId = tab?.id;
       const pageUrl = String(message.pageUrl || tab?.url || "");
       if (!tabId || !/(^|\.)bilibili\.com$/i.test(new URL(pageUrl).hostname)) {
         throw new Error("当前标签页不是 B站视频页面。");
@@ -5685,8 +5815,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "DINGGE_GET_BILIBILI_PART_SIZES") {
     (async () => {
-      const tabId = Number(sender.tab?.id || message.tabId || 0);
-      const tab = sender.tab || (tabId ? await chrome.tabs.get(tabId) : null);
+      const tab = await biliSourceTab();
+      const tabId = tab?.id;
       const pageUrl = String(message.pageUrl || tab?.url || "");
       if (!tabId || !/(^|\.)bilibili\.com$/i.test(new URL(pageUrl).hostname)) {
         throw new Error("当前标签页不是 B站视频页面。");
@@ -5709,8 +5839,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "DINGGE_GET_BILIBILI_QUALITIES") {
     (async () => {
-      const tabId = Number(sender.tab?.id || message.tabId || 0);
-      const tab = sender.tab || (tabId ? await chrome.tabs.get(tabId) : null);
+      const tab = await biliSourceTab();
+      const tabId = tab?.id;
       const pageUrl = String(message.pageUrl || tab?.url || "");
       if (!tabId || !/(^|\.)bilibili\.com$/i.test(new URL(pageUrl).hostname)) {
         throw new Error("当前标签页不是 B站视频页面。");
@@ -5763,9 +5893,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "DINGGE_START_BILIBILI_DOWNLOAD") {
     (async () => {
-      const tabId = Number(sender.tab?.id || message.tabId || 0);
-      const targetTab =
-        sender.tab || (tabId ? await chrome.tabs.get(tabId) : null);
+      const targetTab = await biliSourceTab();
       if (!targetTab?.id) throw new Error("无法取得当前 B站标签页。");
       const hostname = new URL(targetTab.url || message.pageUrl).hostname;
       if (!/(^|\.)bilibili\.com$/i.test(hostname)) {
@@ -5787,7 +5915,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       };
       const jobId = crypto.randomUUID();
       await startVideoResolveTask(jobId);
-      await chrome.storage.local.set(allowedSettings);
+      const savedSettings = { ...allowedSettings };
+      for (const key of message.disabledSettings || []) {
+        if (/^biliDownload(Audio|Srt|Ass|Cover|Danmaku)$/.test(key)) delete savedSettings[key];
+      }
+      await chrome.storage.local.set(savedSettings);
       sendResponse({ started: true, jobId });
       await notify(
         "定格：正在解析 B站视频",
@@ -5802,13 +5934,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             .map(Number)
             .filter((cid) => cid > 0),
         };
-        if (message.packageParts === true) {
+        const withAttachments = allowedSettings.biliDownloadSrt || allowedSettings.biliDownloadAss ||
+          allowedSettings.biliDownloadCover || allowedSettings.biliDownloadDanmaku;
+        if (message.packageParts === true || withAttachments) {
+          requestOptions.currentOnly = message.packageParts !== true;
           await packageBilibiliParts(targetTab, jobId, requestOptions);
         } else {
           await downloadBilibiliContextVideo(targetTab, jobId, requestOptions);
         }
       } catch (error) {
-        await clearActiveJob(jobId);
+        await clearActiveJob(jobId, "failed");
+        chrome.runtime.sendMessage({ type: "DINGGE_BILIBILI_RESULT", warning: true, text: error?.message || "B站下载失败" }).catch(() => {});
         await notify(
           "定格：B站下载失败",
           error?.message || "无法解析当前 B站视频。",
@@ -6001,7 +6137,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "DINGGE_START_ZIP") {
     (async () => {
       try {
-        await startZipTask(message);
+        await startZipTask({ ...message, tabId: sender.tab?.id });
         sendResponse({ started: true, jobId: message.jobId });
       } catch (error) {
         sendResponse({
@@ -6055,6 +6191,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           .sendMessage({
             type: "DINGGE_ZIP_DOWNLOAD_STARTED",
             jobId: message.jobId,
+            failureSummary: message.failureSummary,
             successCount: message.successCount,
             failedCount: message.failedCount,
           })
@@ -6159,10 +6296,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const failedText = message.failedCount
             ? `；${message.failedCount} 个失败${message.failureSummary ? `：${message.failureSummary}` : ""}`
             : "";
-          await notify(
-            "定格：分P视频打包完成",
-            `${message.successCount || 0} 个分P已拆分为 ${message.archiveIndex || 1} 个 ZIP 并开始下载${failedText}。`,
-          );
+          const warning = Boolean(message.failedCount || message.missingCount);
+          const text = message.successCount + " 个视频已打包，生成 " + message.archiveIndex + " 个 ZIP" +
+            failedText + (message.missingCount ? "。未获取 " + message.missingCount + " 项（" +
+              message.missingLabels + "），详见包内《获取结果.txt》" : "。");
+          chrome.runtime.sendMessage({ type: "DINGGE_BILIBILI_RESULT", warning, text }).catch(() => {});
+          await notify(warning ? "定格：打包完成，部分内容缺失" : "定格：视频打包完成", text);
         } else {
           await updateActiveJob(message.jobId, {
             text: `第 ${message.archiveIndex || 1} 个 ZIP 已开始下载，继续处理剩余分P…`,
@@ -6180,8 +6319,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "DINGGE_BILIBILI_PARTS_ZIP_FAILED") {
-    clearActiveJob(message.jobId).catch(() => {});
+    clearActiveJob(message.jobId, "failed").catch(() => {});
     if (canceledJobIds.delete(message.jobId)) return;
+    chrome.runtime.sendMessage({ type: "DINGGE_BILIBILI_RESULT", warning: true, text: message.error || "打包失败" }).catch(() => {});
     notify(
       "定格：分P视频打包失败",
       message.error || "无法生成所选分P视频 ZIP。",
@@ -6231,6 +6371,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .sendMessage({
         type: "DINGGE_HLS_DOWNLOAD_COMPLETE",
         jobId: message.jobId,
+        failureSummary: message.failureSummary,
         successCount: message.successCount,
         failedCount: message.failedCount,
       })

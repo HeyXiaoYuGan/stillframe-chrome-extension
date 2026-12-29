@@ -338,9 +338,9 @@ function setBusy(busy) {
     busy || !state.secretVideo?.candidates?.length;
   elements.biliScanButton.disabled = busy;
   elements.biliDownloadCurrentButton.disabled =
-    busy || state.biliParts.length === 0;
+    busy || biliOptions?.pending || state.biliParts.length === 0;
   elements.biliPackageSelectedButton.disabled =
-    busy || state.selectedBiliCids.size === 0;
+    busy || biliOptions?.pending || state.selectedBiliCids.size === 0;
   elements.biliSelectAllButton.disabled = busy || state.biliParts.length === 0;
   elements.clearScannedButton.disabled = busy || state.images.length === 0;
   elements.imageFilterLevelSelect.disabled = busy;
@@ -396,7 +396,7 @@ async function requestPageMedia({ injectIfMissing = true } = {}) {
     if (!injectIfMissing || !isMissingContentScriptError(error)) throw error;
     await chrome.scripting.executeScript({
       target: { tabId: state.tab.id },
-      files: ["i18n.js", "content.js"],
+      files: ["i18n.js", "bili-options.js", "content.js"],
     });
     return chrome.tabs.sendMessage(state.tab.id, {
       type: "DINGGE_GET_IMAGES",
@@ -450,10 +450,20 @@ async function initialize() {
   );
   elements.biliCodec.value = String(preferences.biliCodec || "avc");
   elements.biliAudio.checked = preferences.biliDownloadAudio !== false;
-  elements.biliSrt.checked = preferences.biliDownloadSrt !== false;
+  elements.biliSrt.checked = preferences.biliDownloadSrt === true;
   elements.biliAss.checked = preferences.biliDownloadAss === true;
   elements.biliCover.checked = preferences.biliDownloadCover === true;
   elements.biliDanmaku.checked = preferences.biliDownloadDanmaku === true;
+  biliOptions = createBiliOptions({
+    inputs: [elements.biliAudio, elements.biliSrt, elements.biliAss, elements.biliCover, elements.biliDanmaku],
+    audioQuality: elements.biliAudioQuality,
+    status: document.querySelector("#biliAvailability"),
+    request: cids => chrome.runtime.sendMessage({
+      type: "DINGGE_GET_BILIBILI_EXTRAS", target: "background",
+      tabId: state.tab.id, quality: elements.biliQuality.value, cids,
+    }),
+    refresh: updateBiliSelectionUI,
+  });
   updateMode(state.mode);
   updateFeature(state.feature);
 
@@ -549,7 +559,7 @@ function handleHlsTerminalMessage(message) {
     setProgress(100, "HLS 视频已开始下载");
     showMessage(
       message.failedCount
-        ? `已合并 ${message.successCount} 个 HLS 视频，${message.failedCount} 个处理失败。`
+        ? `已合并 ${message.successCount} 个 HLS 视频，${message.failedCount} 个处理失败。${message.failureSummary || ""}`
         : `完成！${message.successCount} 个 HLS 视频已合并并开始下载。`,
       message.successCount ? "success" : "error",
     );
@@ -1429,7 +1439,9 @@ async function refreshBilibiliPartSizes() {
   }
 }
 
+let biliOptions;
 function updateBiliSelectionUI() {
+  biliOptions?.update([...state.selectedBiliCids]);
   const selectedCount = state.selectedBiliCids.size;
   const selectableCount = Math.min(50, state.biliParts.length);
   const listLabel = state.biliListKind === "season" ? "视频" : "分P";
@@ -1457,12 +1469,13 @@ function updateBiliSelectionUI() {
     ? `打包下载视频（${selectedCount}）`
     : "打包下载视频";
   elements.biliDownloadCurrentButton.disabled =
-    state.busy || state.biliParts.length === 0;
+    state.busy || biliOptions?.pending || state.biliParts.length === 0;
   elements.biliPackageSelectedButton.disabled =
-    state.busy || state.biliParts.length < 2 || selectedCount === 0;
+    state.busy || biliOptions?.pending || selectedCount === 0;
 }
 
 function renderBilibiliParts(partList = {}) {
+  biliOptions.reset(partList, state.tab?.url || location.href);
   state.biliParts = Array.isArray(partList.parts) ? partList.parts : [];
   state.biliMainTitle = String(partList.title || "当前 B站视频").trim();
   state.biliListKind = String(partList.kind || "single");
@@ -1475,6 +1488,9 @@ function renderBilibiliParts(partList = {}) {
     Number(new URL(state.tab?.url || location.href).searchParams.get("p")) || 1,
   );
   state.selectedBiliCids.clear();
+  if (state.biliParts.length === 1 && Number(state.biliParts[0].cid) > 0) {
+    state.selectedBiliCids.add(Number(state.biliParts[0].cid));
+  }
   state.biliPartSizes.clear();
   elements.biliPartList.replaceChildren();
   state.biliParts.forEach((part) => {
@@ -1535,17 +1551,16 @@ function renderBilibiliParts(partList = {}) {
 }
 
 function limitBiliSelect(select, values) {
-  const available = new Set(
-    (Array.isArray(values) ? values : []).map((value) => String(value)),
-  );
-  if (!available.size) return;
-  const preferred = select.value;
-  [...select.options]
-    .filter((option) => !available.has(option.value))
-    .forEach((option) => option.remove());
-  select.value = [...select.options].some((option) => option.value === preferred)
-    ? preferred
-    : select.options[0]?.value || preferred;
+  const available = new Set((values || []).map(String));
+  const options = [...select.options];
+  for (const option of options) {
+    option.hidden = option.disabled = !available.has(option.value);
+  }
+  const first = options.find(option => !option.disabled);
+  if (first && !available.has(select.value)) select.value = first.value;
+  select.dataset.unavailable = String(!first);
+  select.disabled = !first || (select === elements.biliAudioQuality && elements.biliAudio.disabled);
+  select.title = first ? "" : "未检测到可选规格";
 }
 
 async function scanBilibiliVideos() {
@@ -1577,17 +1592,9 @@ async function scanBilibiliVideos() {
       tabId: state.tab.id,
       pageUrl: state.tab.url,
     });
-    if (qualityResponse?.ok) {
-      limitBiliSelect(
-        elements.biliQuality,
-        qualityResponse.availableQualities,
-      );
-      limitBiliSelect(
-        elements.biliAudioQuality,
-        qualityResponse.availableAudioQualities,
-      );
-      limitBiliSelect(elements.biliCodec, qualityResponse.availableCodecs);
-    }
+    limitBiliSelect(elements.biliQuality, qualityResponse?.availableQualities);
+    limitBiliSelect(elements.biliAudioQuality, qualityResponse?.availableAudioQualities);
+    limitBiliSelect(elements.biliCodec, qualityResponse?.availableCodecs);
     void refreshBilibiliPartSizes();
   } catch (error) {
     renderBilibiliParts({ parts: [] });
@@ -1614,7 +1621,7 @@ function biliDownloadSettings() {
 }
 
 async function startPanelBilibiliDownload(packageParts = false) {
-  if (state.busy || !state.tab?.id || !state.biliParts.length) return;
+  if (state.busy || biliOptions.pending || !state.tab?.id || !state.biliParts.length) return;
   const partCids = packageParts ? [...state.selectedBiliCids] : [];
   if (packageParts && !partCids.length) {
     showMessage("请至少选择一个分P视频。", "error");
@@ -1651,6 +1658,7 @@ async function startPanelBilibiliDownload(packageParts = false) {
       pageUrl: state.tab.url,
       packageParts,
       partCids,
+      disabledSettings: biliOptions.disabledSettings(),
       settings: biliDownloadSettings(),
     });
     if (!response?.started) {
@@ -2697,6 +2705,7 @@ async function downloadSelectedImages() {
         /\.m3u8(?:$|[?#])/i.test(image.url)
       ) {
         hlsItems.push({
+          tabId: state.tab?.id,
           url: image.hlsUrl || image.url,
           name: imageFilename(image, index),
         });
@@ -2950,6 +2959,7 @@ async function packageSelectedImages() {
                 ? image.url
                 : image.fallbackUrl || image.url,
             name,
+            tabId: state.tab?.id,
             streamType: image.hlsUrl ? "hls" : image.streamType || "",
           }];
         }
@@ -3522,6 +3532,12 @@ chrome.runtime.onMessage.addListener((message, sender) => {
     return;
   }
 
+  if (message?.type === "DINGGE_BILIBILI_RESULT") {
+    elements.progress.hidden = true;
+    showMessage(message.text, message.warning ? "error" : "success");
+    return;
+  }
+
   if (message?.type === "DINGGE_JOB_STATUS") {
     if (message.job) {
       showBackgroundJob(message.job);
@@ -3570,7 +3586,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
       setProgress(100, "ZIP 已开始下载");
       showMessage(
         message.failedCount
-          ? `ZIP 已开始下载：成功打包 ${message.successCount} 项，${message.failedCount} 项受原网站限制。`
+          ? `ZIP 已开始下载：成功打包 ${message.successCount} 项，${message.failedCount} 项未打包。${message.failureSummary || ""}`
           : `完成！${message.successCount} 项媒体已在后台打包并开始下载。`,
         "success",
       );

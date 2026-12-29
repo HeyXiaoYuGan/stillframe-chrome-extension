@@ -41,7 +41,7 @@
             <option value="en">English</option>
           </select>
           <button id="openOptionsButton" type="button">设置</button>
-          <span class="version" id="versionLabel">V1.0.4</span>
+          <span class="version" id="versionLabel">V1.0.6</span>
         </div>
       </header>
 
@@ -321,12 +321,13 @@
 
           <div class="bili-extras">
             <label><input id="biliAudio" type="checkbox" checked>音频</label>
-            <label><input id="biliSrt" type="checkbox" checked>SRT 字幕</label>
+            <label><input id="biliSrt" type="checkbox">SRT 字幕</label>
             <label><input id="biliAss" type="checkbox">ASS 字幕</label>
             <label><input id="biliCover" type="checkbox">封面</label>
             <label><input id="biliDanmaku" type="checkbox">XML 弹幕</label>
           </div>
 
+          <div id="biliAvailability" role="status" hidden></div>
           <div class="bili-part-list" id="biliPartList"></div>
 
           <div class="bili-actions">
@@ -376,6 +377,7 @@
       </footer>
     </main>
     <script src="i18n.js"></script>
+    <script src="bili-options.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>
