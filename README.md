@@ -8,6 +8,18 @@ StillFrame 是一款面向 Chrome 及 Chromium 浏览器的网页媒体提取扩
 
 它支持普通网页媒体扫描、图片画廊、批量下载、ZIP 打包、网页截图，并针对 Pinterest、网页版抖音和 B站提供专用处理能力。媒体解析、截图拼接、ZIP 生成以及 B站 DASH 音视频封装均在本地完成，不依赖维护者运营的服务器。
 
+## 界面截图 · Screenshots
+
+**浏览全部媒体**
+
+![浏览全部媒体，按方块布局查看和批量选择图片](https://github.com/HeyXiaoYuGan/stillframe-chrome-extension/releases/download/v1.0.6/stillframe-v1.0.6-gallery.png)
+
+| 媒体扫描 | B站视频打包 | 完整网页截图 |
+| :---: | :---: | :---: |
+| ![扫描网页图片并选择下载内容](https://github.com/HeyXiaoYuGan/stillframe-chrome-extension/releases/download/v1.0.6/stillframe-v1.0.6-media.png) | ![选择分P、音频、字幕、封面和弹幕](https://github.com/HeyXiaoYuGan/stillframe-chrome-extension/releases/download/v1.0.6/stillframe-v1.0.6-bilibili.png) | ![截取完整页面并保存为自动分页的 PDF](https://github.com/HeyXiaoYuGan/stillframe-chrome-extension/releases/download/v1.0.6/stillframe-v1.0.6-capture.png) |
+
+截图来自 v1.0.6。B站列表使用模拟数据，媒体示例图片来自 [NASA 影像库](https://images.nasa.gov/)。
+
 ## 安装与更新
 
 使用支持 Manifest V3 的桌面版 Chrome 116 或更高版本。解压 ZIP，在 chrome://extensions 打开开发者模式，选择「加载已解压的扩展程序」并选中含 manifest.json 的目录。更新时请将文件覆盖到原安装目录，点击扩展的重新加载按钮，再刷新视频页。无需安装开发工具。请保证本地磁盘空间充足，按网站要求自行登录。
